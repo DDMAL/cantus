@@ -9,15 +9,15 @@ import Dict exposing (Dict)
 import Filters exposing (Filters, applyFilterToggle, applyFloatFilter, applyIntFilter, applyStringFilter, decodeFilterJson, encodeActiveFilters, resetAltColourAdjust, resetFilters, updateFilters)
 import Http
 import IIIF
-import IIIF.Annotation as IIIFAnnotation
 import IIIF.Language exposing (Language(..))
-import IIIF.Presentation exposing (AnnotationSource(..), Collection, CollectionItem(..), IIIFCollection(..), IIIFManifest(..), IIIFResource(..), Range, RangeItem(..), ViewingDirection(..), isPagedLayout, manifestViewingLayout, toCanvases, toHomepage, toMetadata, toRanges, toViewingDirection)
+import IIIF.Presentation exposing (AnnotationSource(..), Canvas, Collection, CollectionItem(..), IIIFCollection(..), IIIFManifest(..), IIIFResource(..), ViewingDirection(..), canvasLabel, isPagedLayout, manifestViewingLayout, toCanvases, toHomepage, toMetadata, toRanges, toViewingDirection)
 import IIIF.Version
 import Json.Decode as Decode
 import Json.Encode as Encode
 import Model exposing (ContentsView(..), Model, ResourceResponse(..), Response(..), SidebarState(..), ViewMode(..), currentManifest, getPageAt, manifestToPages, primaryImage)
 import Msg exposing (Msg(..))
 import Process
+import RangeIndex
 import Set
 import Task
 import Url.Builder
@@ -110,6 +110,9 @@ port pageIndexChangedInstant : (Int -> msg) -> Sub msg
 port pageLabelsUpdated : List String -> Cmd msg
 
 
+port pagePreviewPoliciesUpdated : List { sourceId : String, crossOrigin : Maybe String } -> Cmd msg
+
+
 port pagesUpdated :
     List
         { index : Int
@@ -153,7 +156,10 @@ port tileSourceResolutionFailed : { requestId : String, message : String } -> Cm
 port tileSourceResolutionSucceeded : Encode.Value -> Cmd msg
 
 
-port tileSourcesUpdated : { resourceId : String, tileSources : List { sourceId : String, url : String, isStatic : Bool, canvasId : String }, initialPageIndex : Int } -> Cmd msg
+port tileSourcesUpdated : { resourceId : String, tileSources : List { sourceId : String, url : String, isStatic : Bool, canvasId : String, preview : { url : String, fallbackUrl : String, crossOrigin : Maybe String } }, initialPageIndex : Int } -> Cmd msg
+
+
+port viewerAnnotationPagesRequested : (List Int -> msg) -> Sub msg
 
 
 port viewerLoadingChanged : (Bool -> msg) -> Sub msg
@@ -180,6 +186,7 @@ type alias Flags =
     , sidebarWidth : Int
     , sidebarPanel : String
     , showTitle : Bool
+    , showLogoutButton : Bool
     , userLanguage : String
     , enableAnnotations : Bool
     , enableAnnotationSelection : Bool
@@ -229,21 +236,11 @@ annotationServerUrl server canvasId version =
         server ++ query
 
 
-annotationSourcesForManifest : IIIFManifest -> Dict String (List AnnotationSource)
-annotationSourcesForManifest manifest =
-    toCanvases manifest
+annotationSourcesForCanvases : List Canvas -> Dict String (List AnnotationSource)
+annotationSourcesForCanvases canvases =
+    canvases
         |> List.map (\canvas -> ( canvas.id, canvas.annotationSources ))
         |> Dict.fromList
-
-
-buildRangeIndexMap : Dict String Int -> List Range -> Dict String (Maybe Int)
-buildRangeIndexMap canvasIndex ranges =
-    List.foldl
-        (\range acc ->
-            Dict.union (rangeIndexMapForRange canvasIndex range) acc
-        )
-        Dict.empty
-        ranges
 
 
 clearViewer : String -> Cmd msg
@@ -338,22 +335,15 @@ handleManifestLoaded resourceId initialPage model manifest =
                                 , url = image.tileSource
                                 , isStatic = image.isStatic
                                 , canvasId = page.canvasId
+                                , preview =
+                                    { url = page.thumbUrl
+                                    , fallbackUrl = page.fallbackThumbUrl
+                                    , crossOrigin = Auth.thumbnailCrossOrigin image.sourceId initialAuth
+                                    }
                                 }
                             )
                 )
                 pages
-
-        authSources =
-            pages
-                |> List.concatMap .images
-                |> List.map
-                    (\image ->
-                        { id = image.sourceId
-                        , url = image.tileSource
-                        , isStatic = image.isStatic
-                        , auth = image.auth
-                        }
-                    )
 
         pageAspects =
             List.map .aspect pages
@@ -381,29 +371,53 @@ handleManifestLoaded resourceId initialPage model manifest =
         direction =
             viewingDirectionToString viewingDirection
 
-        canvasIndexMap =
+        canvases =
             toCanvases manifest
+
+        authSources =
+            pages
+                |> List.concatMap .images
+                |> List.map
+                    (\image ->
+                        { id = image.sourceId
+                        , url = image.tileSource
+                        , isStatic = image.isStatic
+                        , auth = image.auth
+                        }
+                    )
+
+        initialAuth =
+            Auth.registerSources authSources Auth.init
+
+        canvasIndexMap =
+            canvases
                 |> List.indexedMap (\index canvas -> ( canvas.id, index ))
                 |> Dict.fromList
 
-        rangeIndexMap =
+        canvasLabelMap =
+            canvases
+                |> List.map (\canvas -> ( canvas.id, canvasLabel canvas ))
+                |> Dict.fromList
+
+        rangeIndexes =
             toRanges manifest
-                |> Maybe.map (buildRangeIndexMap canvasIndexMap)
-                |> Maybe.withDefault Dict.empty
+                |> Maybe.withDefault []
+                |> RangeIndex.build canvasIndexMap canvasLabelMap
     in
     ( { model
         | currentZoom = Nothing
-        , annotationSources = annotationSourcesForManifest manifest
+        , annotationSources = annotationSourcesForCanvases canvases
         , annotationLoading = Set.empty
+        , annotationGeneration = model.annotationGeneration + 1
         , annotationsByCanvas = Dict.empty
-        , auth = Auth.registerSources authSources Auth.init
+        , auth = initialAuth
         , filters = resetFilters
         , hasTileSources = not (List.isEmpty tileSources)
         , initialZoom = Nothing
         , isViewerLoading = False
         , pageViewOpen = False
         , pages = pages
-        , rangeIndexMap = rangeIndexMap
+        , rangeIndexes = rangeIndexes
         , response = Loaded manifest
         , sidebarPanel = availableSidebarPanel
         , sidebarState = nextSidebarState
@@ -530,6 +544,7 @@ init flags =
       , annotationsVisible = flags.enableAnnotations
       , annotationSources = Dict.empty
       , annotationLoading = Set.empty
+      , annotationGeneration = 0
       , annotationsByCanvas = Dict.empty
       , filterGroupExpanded = Set.empty
       , filters = resetFilters
@@ -552,7 +567,7 @@ init flags =
       , pages = []
       , pendingThumbScroll = Nothing
       , pendingPublicResource = Nothing
-      , rangeIndexMap = Dict.empty
+      , rangeIndexes = RangeIndex.empty
       , resourceResponse = ResourceLoading
       , response = Loading
       , rootElementId = flags.rootElementId
@@ -560,6 +575,7 @@ init flags =
       , selectedRangeId = Nothing
       , shiftByOne = False
       , showTitle = flags.showTitle
+      , showLogoutButton = flags.showLogoutButton
       , sidebarDrag = Nothing
       , sidebarPanel = sidebarPanel
       , sidebarState = sidebarState
@@ -684,58 +700,6 @@ publicPages pages =
         |> List.filterMap identity
 
 
-rangeIndexMapForRange :
-    Dict String Int
-    -> Range
-    -> Dict String (Maybe Int)
-rangeIndexMapForRange canvasIndex range =
-    let
-        ( firstIndex, childMap ) =
-            rangeItemsIndexMap canvasIndex range.items
-    in
-    Dict.insert range.id firstIndex childMap
-
-
-rangeItemsIndexMap :
-    Dict String Int
-    -> List RangeItem
-    -> ( Maybe Int, Dict String (Maybe Int) )
-rangeItemsIndexMap canvasIndex items =
-    List.foldl
-        (\item ( maybeFirst, acc ) ->
-            case item of
-                RangeCanvas canvasId ->
-                    let
-                        nextFirst =
-                            case maybeFirst of
-                                Just _ ->
-                                    maybeFirst
-
-                                Nothing ->
-                                    Dict.get canvasId canvasIndex
-                    in
-                    ( nextFirst, acc )
-
-                RangeRange range ->
-                    let
-                        rangeMap =
-                            rangeIndexMapForRange canvasIndex range
-
-                        nextFirst =
-                            case maybeFirst of
-                                Just _ ->
-                                    maybeFirst
-
-                                Nothing ->
-                                    Dict.get range.id rangeMap
-                                        |> Maybe.withDefault Nothing
-                    in
-                    ( nextFirst, Dict.union rangeMap acc )
-        )
-        ( Nothing, Dict.empty )
-        items
-
-
 replaceCollectionById : String -> Collection -> Collection -> Collection
 replaceCollectionById collectionId replacement collection =
     let
@@ -822,8 +786,8 @@ requestAnnotations canvasId model =
                     |> Maybe.withDefault []
 
             request url =
-                IIIF.requestAnnotationPage
-                    (ServerRespondedWithAnnotations canvasId)
+                Annotation.requestPage
+                    (ServerRespondedWithAnnotations model.annotationGeneration canvasId)
                     model.acceptHeaders
                     url
 
@@ -836,7 +800,7 @@ requestAnnotations canvasId model =
                                     Nothing
 
                                 InlineAnnotationPage value ->
-                                    Decode.decodeValue IIIFAnnotation.decodePage value |> Result.toMaybe
+                                    Decode.decodeValue Annotation.decodePage value |> Result.toMaybe
                         )
                     |> List.concat
 
@@ -878,7 +842,7 @@ requestAnnotations canvasId model =
         ( { nextModel | annotationLoading = Set.insert canvasId nextModel.annotationLoading }
         , Cmd.batch
             (List.map request (urls ++ fallback)
-                ++ [ annotationsUpdated { canvasId = canvasId, annotations = List.map (Annotation.encode (annotationImageServiceForCanvas canvasId model)) inlineAnnotations } ]
+                ++ [ annotationsUpdated { canvasId = canvasId, annotations = List.map (Annotation.encodeWithBodies (annotationImageServiceForCanvas canvasId model)) inlineAnnotations } ]
             )
         )
 
@@ -1116,6 +1080,7 @@ subscriptions model =
         , zoomChanged UserChangedZoomLevel
         , viewerLoadingChanged ViewerLoadingChanged
         , viewerPageLoaded ViewerLoadedPage
+        , viewerAnnotationPagesRequested ViewerRequestedAnnotationPages
         , Browser.Events.onResize (\width _ -> ViewportChanged width)
         , case model.sidebarDrag of
             Just _ ->
@@ -1147,8 +1112,33 @@ update msg model =
             let
                 ( nextAuth, effects ) =
                     Auth.update event model.auth
+
+                changedPolicies =
+                    model.pages
+                        |> List.filterMap primaryImage
+                        |> List.filterMap
+                            (\image ->
+                                let
+                                    policy =
+                                        Auth.thumbnailCrossOrigin image.sourceId nextAuth
+                                in
+                                if policy /= Auth.thumbnailCrossOrigin image.sourceId model.auth then
+                                    Just { sourceId = image.sourceId, crossOrigin = policy }
+
+                                else
+                                    Nothing
+                            )
             in
-            ( { model | auth = nextAuth }, runAuthEffects effects )
+            ( { model | auth = nextAuth }
+            , Cmd.batch
+                [ runAuthEffects effects
+                , if List.isEmpty changedPolicies then
+                    Cmd.none
+
+                  else
+                    pagePreviewPoliciesUpdated changedPolicies
+                ]
+            )
 
         ClientRequestedLayoutMode requestedMode ->
             let
@@ -1894,25 +1884,47 @@ update msg model =
                 Nothing ->
                     ( model, Cmd.none )
 
-        ServerRespondedWithAnnotations canvasId result ->
-            let
-                nextModel =
-                    { model | annotationLoading = Set.remove canvasId model.annotationLoading }
-            in
-            case result of
-                Ok annotations ->
-                    let
-                        merged =
-                            Dict.get canvasId nextModel.annotationsByCanvas
-                                |> Maybe.withDefault []
-                                |> (\existing -> annotations ++ existing)
-                    in
-                    ( { nextModel | annotationsByCanvas = Dict.insert canvasId merged nextModel.annotationsByCanvas }
-                    , annotationsUpdated { canvasId = canvasId, annotations = List.map (Annotation.encode (annotationImageServiceForCanvas canvasId nextModel)) merged }
-                    )
+        ViewerRequestedAnnotationPages indexes ->
+            List.foldl
+                (\index ( currentModel, commands ) ->
+                    case getPageAt index currentModel.pages of
+                        Just page ->
+                            let
+                                ( nextModel, command ) =
+                                    requestAnnotations page.canvasId currentModel
+                            in
+                            ( nextModel, command :: commands )
 
-                Err _ ->
-                    ( nextModel, Cmd.none )
+                        Nothing ->
+                            ( currentModel, commands )
+                )
+                ( model, [] )
+                indexes
+                |> Tuple.mapSecond Cmd.batch
+
+        ServerRespondedWithAnnotations generation canvasId result ->
+            if generation /= model.annotationGeneration then
+                ( model, Cmd.none )
+
+            else
+                let
+                    nextModel =
+                        { model | annotationLoading = Set.remove canvasId model.annotationLoading }
+                in
+                case result of
+                    Ok annotations ->
+                        let
+                            merged =
+                                Dict.get canvasId nextModel.annotationsByCanvas
+                                    |> Maybe.withDefault []
+                                    |> (\existing -> annotations ++ existing)
+                        in
+                        ( { nextModel | annotationsByCanvas = Dict.insert canvasId merged nextModel.annotationsByCanvas }
+                        , annotationsUpdated { canvasId = canvasId, annotations = List.map (Annotation.encodeWithBodies (annotationImageServiceForCanvas canvasId nextModel)) merged }
+                        )
+
+                    Err _ ->
+                        ( nextModel, Cmd.none )
 
         UserToggledAnnotations ->
             ( { model | annotationsVisible = not model.annotationsVisible }

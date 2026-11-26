@@ -5,8 +5,10 @@ import divaCss from "../cache/diva.css";
 // @ts-ignore
 import { Elm } from "../cache/elm-esm.js";
 
+import { annotationBodies, type AnnotationBody, isPlainTextBody } from "./annotation-bodies";
+import { AnnotationIndex } from "./annotation-index";
 import { AuthBrowser, type ResolvedTileSource, type TileSourceDescriptor } from "./auth";
-import { Filters, setFilterOptions } from "./filters";
+import { batchFilterProcessors, type FilterOptions, type FilterProcessor, Filters, setFilterOptions } from "./filters";
 import { iiifImageRegionUrl } from "./image-utils";
 import type {
     DivaAnnotation,
@@ -163,12 +165,14 @@ type TileSourceEntry = {
     url: string;
     isStatic: boolean;
     canvasId?: string;
+    preview?: { url: string; fallbackUrl: string; crossOrigin: string | null };
 };
 
 type ViewerAnnotation = {
     id: string;
     text: string;
     html?: string;
+    bodies?: AnnotationBody[];
     imageService: string | null;
     shape: { kind: "rect" | "svg"; x?: number; y?: number; width?: number; height?: number; value?: string };
 };
@@ -195,24 +199,7 @@ type PublicPageEntry = {
 const copyAnnotation = (annotation: DivaAnnotation): DivaAnnotation =>
     JSON.parse(JSON.stringify(annotation)) as DivaAnnotation;
 
-const annotationBodyText = (body: unknown): string => {
-    if (typeof body === "string")
-    {
-        return body;
-    }
-    if (Array.isArray(body))
-    {
-        return body.length > 0 ? annotationBodyText(body[0]) : "";
-    }
-    if (body && typeof body === "object")
-    {
-        const value = body as Record<string, unknown>;
-        return typeof value.value === "string" ? value.value : typeof value.chars === "string"
-            ? value.chars
-            : "";
-    }
-    return "";
-};
+const annotationBodyText = (body: unknown): string => annotationBodies(body).map(entry => entry.value).join("\n\n");
 
 const plainAnnotationText = (html: string): string => html.replace(/<[^>]*>/g, "");
 
@@ -273,18 +260,32 @@ const normalizePublicAnnotation = (
     {
         throw new TypeError("An annotation target must identify a Canvas and use a supported xywh or SVG selector.");
     }
-    const body = annotationBodyText(annotation.body ?? (annotation as Record<string, unknown>).resource);
+    const bodies = annotationBodies(annotation.body ?? (annotation as Record<string, unknown>).resource);
+    const body = bodies.map(entry => entry.value).join("\n\n");
     return {
         canvasId,
         publicAnnotation: copyAnnotation(annotation),
-        viewerAnnotation: { id: annotation.id, text: plainAnnotationText(body), html: body, imageService, shape },
+        viewerAnnotation: {
+            id: annotation.id,
+            text: bodies.map(entry => isPlainTextBody(entry) ? entry.value : plainAnnotationText(entry.value)).join(
+                "\n\n",
+            ),
+            html: body,
+            bodies,
+            imageService,
+            shape,
+        },
     };
 };
 
 const publicAnnotationFromViewer = (canvasId: string, annotation: ViewerAnnotation): DivaAnnotation => ({
     id: annotation.id,
     type: "Annotation",
-    body: { type: "TextualBody", value: annotation.html ?? annotation.text },
+    body: annotation.bodies
+        ? annotation.bodies.length === 1
+            ? { type: "TextualBody", ...annotation.bodies[0] }
+            : annotation.bodies.map(body => ({ type: "TextualBody", ...body }))
+        : { type: "TextualBody", value: annotation.html ?? annotation.text },
     target: annotation.shape.kind === "rect"
         ? {
             type: "SpecificResource",
@@ -315,8 +316,12 @@ type ElmPorts = {
     annotationsUpdated: { subscribe: (callback: (value: AnnotationPayload) => void) => void };
     annotationsVisibilityUpdated: { subscribe: (callback: (visible: boolean) => void) => void };
     viewerPageLoaded: { send: (index: number) => void };
+    viewerAnnotationPagesRequested: { send: (indexes: number[]) => void };
     pageAspectsUpdated: { subscribe: (callback: (aspects: number[]) => void) => void };
     pageLabelsUpdated: { subscribe: (callback: (labels: string[]) => void) => void };
+    pagePreviewPoliciesUpdated: {
+        subscribe: (callback: (policies: Array<{ sourceId: string; crossOrigin: string | null }>) => void) => void;
+    };
     pagesUpdated: { subscribe: (callback: (pages: PublicPageEntry[]) => void) => void };
     zoomLevelUpdated: { subscribe: (callback: (zoom: number) => void) => void };
     zoomBy: { subscribe: (callback: (factor: number) => void) => void };
@@ -421,6 +426,7 @@ export class Diva extends EventTarget
     private filterViewer: any = null;
     private filterViewerElement: HTMLElement | null = null;
     private filterOptions: FilterSettings | null = null;
+    private appliedPixelFilterKey: string | null = null;
     private filterViewerFlipped = false;
     private filterAccessBlocked = false;
     private currentFilterSourceKey: string | null = null;
@@ -433,6 +439,7 @@ export class Diva extends EventTarget
     private readonly handlePageChangeBound: (event: Event) => void;
     private readonly handleAnnotationSelectBound: (event: Event) => void;
     private readonly handlePageLoadedBound: (event: Event) => void;
+    private readonly handlePreviewAnnotationsBound: (event: Event) => void;
     private readonly handleZoomChangeBound: (event: Event) => void;
     private readonly handleLoadingChangeBound: (event: Event) => void;
     private readonly handleStaticImageCorsFallbackBound: (event: Event) => void;
@@ -444,6 +451,8 @@ export class Diva extends EventTarget
     private readonly pagesByLabel: Map<string, DivaPage> = new Map();
     private readonly manifestAnnotationsByCanvas: Map<string, StoredAnnotation[]> = new Map();
     private readonly apiAnnotationsByCanvas: Map<string, StoredAnnotation[]> = new Map();
+    private readonly manifestAnnotationIndex = new AnnotationIndex<StoredAnnotation>();
+    private readonly apiAnnotationIndex = new AnnotationIndex<StoredAnnotation>();
     private readonly clearedAnnotationCanvases: Set<string> = new Set();
     private readonly annotationImageServicesByCanvas: Map<string, string | null> = new Map();
     private annotationSelectionEnabled = true;
@@ -543,6 +552,7 @@ export class Diva extends EventTarget
         this.handlePageChangeBound = this.handlePageChange.bind(this);
         this.handleAnnotationSelectBound = this.handleAnnotationSelect.bind(this);
         this.handlePageLoadedBound = this.handlePageLoaded.bind(this);
+        this.handlePreviewAnnotationsBound = this.handlePreviewAnnotations.bind(this);
         this.handleZoomChangeBound = this.handleZoomChange.bind(this);
         this.handleLoadingChangeBound = this.handleLoadingChange.bind(this);
         this.handleStaticImageCorsFallbackBound = this.handleStaticImageCorsFallback.bind(this);
@@ -570,6 +580,7 @@ export class Diva extends EventTarget
                 sidebarWidth,
                 sidebarPanel,
                 showTitle: flags.showTitle !== false,
+                showLogoutButton: flags.showLogoutButton !== false,
                 userLanguage: flags.setLanguage || langCode,
                 enableAnnotations: flags.enableAnnotations === true,
                 enableAnnotationSelection: flags.enableAnnotationSelection !== false,
@@ -591,6 +602,7 @@ export class Diva extends EventTarget
         this.bindPageChange();
         this.bindViewerEvent("diva-annotation-select", this.handleAnnotationSelectBound as EventListener);
         this.bindViewerEvent("diva-page-loaded", this.handlePageLoadedBound as EventListener);
+        this.bindViewerEvent("diva-preview-annotations-requested", this.handlePreviewAnnotationsBound as EventListener);
         this.bindFullscreenChange();
         this.bindZoomChange();
         this.bindLoadingChange();
@@ -641,6 +653,9 @@ export class Diva extends EventTarget
 
     private bindPorts(): void
     {
+        this.getPort("pagePreviewPoliciesUpdated").subscribe((policies) => {
+            this.callViewerMethodWhenReady("setPagePreviewPolicies", policies);
+        });
         this.getPort("tileSourcesUpdated")
             .subscribe((update: { resourceId: string; tileSources: TileSourceEntry[]; initialPageIndex: number }) => {
                 if (this.annotationResourceId !== update.resourceId)
@@ -648,6 +663,8 @@ export class Diva extends EventTarget
                     this.annotationResourceId = update.resourceId;
                     this.manifestAnnotationsByCanvas.clear();
                     this.apiAnnotationsByCanvas.clear();
+                    this.manifestAnnotationIndex.clear();
+                    this.apiAnnotationIndex.clear();
                     this.clearedAnnotationCanvases.clear();
                     this.annotationImageServicesByCanvas.clear();
                 }
@@ -675,6 +692,12 @@ export class Diva extends EventTarget
                     publicAnnotation: publicAnnotationFromViewer(value.canvasId, annotation),
                     viewerAnnotation: { ...annotation, imageService: annotation.imageService ?? null },
                 })),
+            );
+            this.manifestAnnotationIndex.set(
+                value.canvasId,
+                this.manifestAnnotationsByCanvas.get(value.canvasId)!,
+                (annotation) => annotation.viewerAnnotation.id,
+                true,
             );
             this.applyAnnotationsForCanvas(value.canvasId);
         });
@@ -763,10 +786,19 @@ export class Diva extends EventTarget
         });
 
         this.getPort("authSourcesInvalidated")
-            .subscribe((sourceIds: string[]) => {
-                this.auth.invalidateSources(sourceIds);
-                this.callViewerMethodWhenReady("invalidateTileSources", sourceIds);
-            });
+            .subscribe((sourceIds: string[]) => this.invalidateSources(sourceIds));
+    }
+
+    private invalidateSources(sourceIds: string[]): void
+    {
+        this.auth.invalidateSources(sourceIds);
+        this.callViewerMethodWhenReady("invalidateTileSources", sourceIds);
+        if (this.currentFilterSourceKey && sourceIds.includes(JSON.parse(this.currentFilterSourceKey)[0]))
+        {
+            // The same URL may resolve to different pixels/credentials after auth.
+            this.currentFilterSourceKey = null;
+            this.appliedPixelFilterKey = null;
+        }
     }
 
     private ensureMainViewer(): any
@@ -822,22 +854,29 @@ export class Diva extends EventTarget
 
     private findStoredAnnotation(annotationId: string): StoredAnnotation | undefined
     {
-        for (
-            const canvasId of new Set([
-                ...this.manifestAnnotationsByCanvas.keys(),
-                ...this.apiAnnotationsByCanvas.keys(),
-            ])
-        )
+        const manifest = this.manifestAnnotationIndex.entries(annotationId);
+        const api = this.apiAnnotationIndex.entries(annotationId);
+        let found: StoredAnnotation | undefined;
+        let firstManifest = Infinity;
+        let firstApi = Infinity;
+        // Only canvases containing this ID compete. Manifest canvas insertion
+        // order precedes API-only canvases, even for API-only IDs on that canvas.
+        for (const canvasId of new Set([...(manifest?.keys() ?? []), ...(api?.keys() ?? [])]))
         {
-            const annotation = this.effectiveAnnotationsForCanvas(canvasId).find((candidate) =>
-                candidate.viewerAnnotation.id === annotationId
-            );
-            if (annotation)
+            if (this.clearedAnnotationCanvases.has(canvasId))
             {
-                return annotation;
+                continue;
+            }
+            const manifestRank = this.manifestAnnotationIndex.rank(canvasId);
+            const apiRank = manifestRank === Infinity ? this.apiAnnotationIndex.rank(canvasId) : -1;
+            if (manifestRank < firstManifest || (manifestRank === firstManifest && apiRank < firstApi))
+            {
+                found = api?.get(canvasId) ?? manifest?.get(canvasId);
+                firstManifest = manifestRank;
+                firstApi = apiRank;
             }
         }
-        return undefined;
+        return found;
     }
 
     private rebuildPageIndexes(): void
@@ -926,7 +965,7 @@ export class Diva extends EventTarget
             const sourceId = this.pages[pageIndex]?.primaryImage.id;
             if (
                 sourceId && viewer && typeof viewer.isPageLoaded === "function"
-                && viewer.isPageLoaded(pageIndex, sourceId)
+                && viewer.isPageLoaded(pageIndex, sourceId, requestId)
             )
             {
                 this.completeResource(requestId, url, !replacementCommitted);
@@ -1227,20 +1266,27 @@ export class Diva extends EventTarget
             throw new RangeError(`Annotation Canvas ${stored.canvasId} is not part of the loaded manifest.`);
         }
         stored.viewerAnnotation.imageService = this.annotationImageServicesByCanvas.get(stored.canvasId) ?? null;
-        this.apiAnnotationsByCanvas.forEach((annotations, canvasId) => {
-            const retained = annotations.filter((candidate) =>
+        const affected = new Set(
+            Array.from(this.apiAnnotationIndex.entries(stored.viewerAnnotation.id)?.keys() ?? [])
+                .sort((left, right) => this.apiAnnotationIndex.rank(left) - this.apiAnnotationIndex.rank(right)),
+        );
+        affected.forEach((canvasId) => {
+            const retained = this.apiAnnotationsByCanvas.get(canvasId)!.filter((candidate) =>
                 candidate.viewerAnnotation.id !== stored.viewerAnnotation.id
             );
-            if (retained.length !== annotations.length)
-            {
-                this.apiAnnotationsByCanvas.set(canvasId, retained);
-                this.applyAnnotationsForCanvas(canvasId);
-            }
+            this.apiAnnotationsByCanvas.set(canvasId, retained);
+            this.apiAnnotationIndex.set(canvasId, retained, (annotation) => annotation.viewerAnnotation.id);
         });
         const annotations = this.apiAnnotationsByCanvas.get(stored.canvasId) ?? [];
         this.apiAnnotationsByCanvas.set(stored.canvasId, [...annotations, stored]);
+        this.apiAnnotationIndex.set(
+            stored.canvasId,
+            this.apiAnnotationsByCanvas.get(stored.canvasId)!,
+            (annotation) => annotation.viewerAnnotation.id,
+        );
         this.clearedAnnotationCanvases.delete(stored.canvasId);
-        this.applyAnnotationsForCanvas(stored.canvasId);
+        affected.add(stored.canvasId);
+        affected.forEach((canvasId) => this.applyAnnotationsForCanvas(canvasId));
     }
 
     /**
@@ -1253,7 +1299,7 @@ export class Diva extends EventTarget
         {
             throw new TypeError("Annotations must be an array.");
         }
-        const next = new Map<string, StoredAnnotation[]>();
+        const next = new Map<string, Map<string, StoredAnnotation>>();
         annotations.forEach((annotation) => {
             const stored = normalizePublicAnnotation(annotation);
             if (!this.pagesByCanvasId.has(stored.canvasId))
@@ -1261,18 +1307,23 @@ export class Diva extends EventTarget
                 throw new RangeError(`Annotation Canvas ${stored.canvasId} is not part of the loaded manifest.`);
             }
             stored.viewerAnnotation.imageService = this.annotationImageServicesByCanvas.get(stored.canvasId) ?? null;
-            const canvasAnnotations = next.get(stored.canvasId) ?? [];
-            next.set(stored.canvasId, [
-                ...canvasAnnotations.filter((candidate) =>
-                    candidate.viewerAnnotation.id !== stored.viewerAnnotation.id
-                ),
-                stored,
-            ]);
+            let canvasAnnotations = next.get(stored.canvasId);
+            if (!canvasAnnotations)
+            {
+                canvasAnnotations = new Map();
+                next.set(stored.canvasId, canvasAnnotations);
+            }
+            // Replacement moves an ID to the end, independently per Canvas.
+            canvasAnnotations.delete(stored.viewerAnnotation.id);
+            canvasAnnotations.set(stored.viewerAnnotation.id, stored);
         });
         const affected = new Set([...this.apiAnnotationsByCanvas.keys(), ...next.keys()]);
         this.apiAnnotationsByCanvas.clear();
+        this.apiAnnotationIndex.clear();
         next.forEach((canvasAnnotations, canvasId) => {
-            this.apiAnnotationsByCanvas.set(canvasId, canvasAnnotations);
+            const stored = Array.from(canvasAnnotations.values());
+            this.apiAnnotationsByCanvas.set(canvasId, stored);
+            this.apiAnnotationIndex.set(canvasId, stored, (annotation) => annotation.viewerAnnotation.id);
             this.clearedAnnotationCanvases.delete(canvasId);
         });
         affected.forEach((canvasId) => this.applyAnnotationsForCanvas(canvasId));
@@ -1304,6 +1355,7 @@ export class Diva extends EventTarget
         this.assertAlive();
         this.clearedAnnotationCanvases.add(uri);
         this.apiAnnotationsByCanvas.delete(uri);
+        this.apiAnnotationIndex.delete(uri);
         this.applyAnnotationsForCanvas(uri);
     }
 
@@ -1314,6 +1366,7 @@ export class Diva extends EventTarget
     {
         this.assertAlive();
         this.apiAnnotationsByCanvas.clear();
+        this.apiAnnotationIndex.clear();
         this.pages.forEach((page) => {
             this.clearedAnnotationCanvases.add(page.canvasId);
             this.applyAnnotationsForCanvas(page.canvasId);
@@ -1398,6 +1451,8 @@ export class Diva extends EventTarget
 
     /**
      * Return an annotation body's textual or HTML value, if present.
+     * Multiple textual bodies are returned in source order, separated by blank
+     * lines. This returns source content, not sanitized inspector markup.
      */
     public getAnnotationBody(annotationId: string): string | undefined
     {
@@ -1801,6 +1856,8 @@ export class Diva extends EventTarget
         this.updateState({ destroyed: true, loading: false });
         this.closeFilterPreview();
         this.auth.destroy();
+        this.manifestAnnotationIndex.clear();
+        this.apiAnnotationIndex.clear();
         if (this.viewerMethodRafId !== null)
         {
             cancelAnimationFrame(this.viewerMethodRafId);
@@ -1810,6 +1867,10 @@ export class Diva extends EventTarget
         const root = this.getConnectedRoot();
         this.removeViewerEvent("diva-page-change", this.handlePageChangeBound as EventListener);
         this.removeViewerEvent("diva-page-loaded", this.handlePageLoadedBound as EventListener);
+        this.removeViewerEvent(
+            "diva-preview-annotations-requested",
+            this.handlePreviewAnnotationsBound as EventListener,
+        );
         this.removeViewerEvent("diva-zoom-change", this.handleZoomChangeBound as EventListener);
         this.removeViewerEvent("diva-loading-change", this.handleLoadingChangeBound as EventListener);
         this.removeViewerEvent(
@@ -1853,6 +1914,7 @@ export class Diva extends EventTarget
         this.currentFilterSourceKey = null;
         this.pendingFilterPreview = null;
         this.filterOptions = null;
+        this.appliedPixelFilterKey = null;
         this.setFilterAccessBlocked(false);
         this.filterPreviewRetries = 0;
     }
@@ -1951,6 +2013,15 @@ export class Diva extends EventTarget
         if (typeof annotationId === "string")
         {
             this.emit("annotationselect", { annotationId });
+        }
+    }
+
+    private handlePreviewAnnotations(event: Event): void
+    {
+        const detail = (event as CustomEvent).detail;
+        if (detail?.resourceId === this.annotationResourceId && Array.isArray(detail.indexes))
+        {
+            this.getPort("viewerAnnotationPagesRequested").send(detail.indexes);
         }
     }
 
@@ -2070,6 +2141,8 @@ export class Diva extends EventTarget
                 this.filterViewer.viewport.fitBounds(this.filterViewer.world.getHomeBounds(), true);
             }
             this.filterViewerFlipped = false;
+            // Every open, including reopening the same URL, starts a fresh PCA basis.
+            this.appliedPixelFilterKey = null;
             this.applyFilterOptions();
         });
     }
@@ -2091,6 +2164,7 @@ export class Diva extends EventTarget
             }
             this.filterViewer = null;
             this.currentFilterSourceKey = null;
+            this.appliedPixelFilterKey = null;
             this.filterViewerFlipped = false;
             this.filterViewerElement = element;
         }
@@ -2104,15 +2178,17 @@ export class Diva extends EventTarget
         {
             return;
         }
-        if (this.filterAccessBlocked)
+        const update = buildFilterOptions(
+            this.filterAccessBlocked ? null : this.filterOptions,
+            this.appliedPixelFilterKey,
+        );
+        if (update)
         {
-            setFilterOptions(this.filterViewer, { filters: [] });
-            return;
+            setFilterOptions(this.filterViewer, update.options);
+            this.appliedPixelFilterKey = update.key;
         }
-        const options = buildFilterOptions(this.filterOptions);
-        setFilterOptions(this.filterViewer, options);
 
-        if (this.filterViewer.viewport)
+        if (!this.filterAccessBlocked && this.filterViewer.viewport)
         {
             const rotation = this.filterOptions?.rotation || 0;
             this.filterViewer.viewport.setRotation(rotation);
@@ -2171,6 +2247,10 @@ export class Diva extends EventTarget
 
     private setFilterAccessBlocked(blocked: boolean): void
     {
+        if (this.filterAccessBlocked !== blocked)
+        {
+            this.appliedPixelFilterKey = null;
+        }
         this.filterAccessBlocked = blocked;
         const sidebar = this.root.querySelector<HTMLElement>(".diva-modal-sidebar");
         if (!sidebar)
@@ -2344,41 +2424,14 @@ export class Diva extends EventTarget
 
 type FilterMapping = {
     enabled: keyof FilterSettings;
-    filter: keyof typeof filterFunctions;
+    filter: keyof typeof Filters;
     args?: (keyof FilterSettings)[];
     defaults?: number[];
 };
 
-const filterFunctions = {
-    THRESHOLDING: Filters.THRESHOLDING,
-    BRIGHTNESS: Filters.BRIGHTNESS,
-    SATURATION: Filters.SATURATION,
-    VIBRANCE: Filters.VIBRANCE,
-    HUE: Filters.HUE,
-    CC_RED: Filters.CC_RED,
-    CC_GREEN: Filters.CC_GREEN,
-    CC_BLUE: Filters.CC_BLUE,
-    CONTRAST: Filters.CONTRAST,
-    GAMMA: Filters.GAMMA,
-    GREYSCALE: Filters.GREYSCALE,
-    INVERT: Filters.INVERT,
-    BACKGROUND_NORMALIZE: Filters.BACKGROUND_NORMALIZE,
-    UNSHARP_MASK: Filters.UNSHARP_MASK,
-    ALT_RED_GAMMA: Filters.ALT_RED_GAMMA,
-    ALT_GREEN_GAMMA: Filters.ALT_GREEN_GAMMA,
-    ALT_BLUE_GAMMA: Filters.ALT_BLUE_GAMMA,
-    ALT_RED_SIGMOID: Filters.ALT_RED_SIGMOID,
-    ALT_GREEN_SIGMOID: Filters.ALT_GREEN_SIGMOID,
-    ALT_BLUE_SIGMOID: Filters.ALT_BLUE_SIGMOID,
-    ALT_RED_HUE: Filters.ALT_RED_HUE,
-    ALT_GREEN_HUE: Filters.ALT_GREEN_HUE,
-    ALT_BLUE_HUE: Filters.ALT_BLUE_HUE,
-    ALT_RED_VIBRANCE: Filters.ALT_RED_VIBRANCE,
-    ALT_GREEN_VIBRANCE: Filters.ALT_GREEN_VIBRANCE,
-    ALT_BLUE_VIBRANCE: Filters.ALT_BLUE_VIBRANCE,
-    GLOBAL_PCA_COLOR: Filters.GLOBAL_PCA_COLOR,
-    ADAPTIVE_THRESHOLD: Filters.ADAPTIVE_THRESHOLD,
-};
+// Serializable effective inputs, in processing order. Viewport transforms and
+// disabled settings never enter this list; factories run only after comparison.
+type FilterStep = [keyof typeof Filters, any[]];
 
 const simpleFilterMappings: FilterMapping[] = [
     { enabled: "thresholdEnabled", filter: "THRESHOLDING", args: ["threshold"] },
@@ -2433,33 +2486,33 @@ const altFilterMappings: FilterMapping[] = [
     },
 ];
 
-const appendMappedProcessors = (processors: any[], filters: FilterSettings, mappings: FilterMapping[]): void => {
+const appendMappedFilters = (steps: FilterStep[], filters: FilterSettings, mappings: FilterMapping[]): void => {
     for (const mapping of mappings)
     {
         if (filters[mapping.enabled])
         {
             const filterArgs = mapping.args?.map((key, i) => filters[key] ?? (mapping.defaults?.[i] ?? 0)) ?? [];
-            const filterFn = filterFunctions[mapping.filter] as (...args: any[]) => any;
-            processors.push(filterFn(...(filterArgs as any[])));
+            steps.push([mapping.filter, filterArgs]);
         }
     }
 };
 
-const buildFilterOptions = (filters: FilterSettings | null): any => {
-    if (!filters)
-    {
-        return { filters: [], loadMode: "sync" };
-    }
-
-    const processors: any[] = [];
+const buildFilterOptions = (
+    filters: FilterSettings | null,
+    previousKey: string | null,
+): { key: string; options: FilterOptions } | null => {
+    filters = filters || {};
+    const steps: FilterStep[] = [];
 
     // Keep this order stable: simple -> special-case -> alt mappings.
-    appendMappedProcessors(processors, filters, simpleFilterMappings);
+    appendMappedFilters(steps, filters, simpleFilterMappings);
 
     if (filters.morphEnabled)
     {
-        const comparator = filters.morphOperation === "dilate" ? Math.max : Math.min;
-        processors.push(Filters.MORPHOLOGICAL_OPERATION(filters.morphKernel ?? 3, comparator));
+        steps.push(["MORPHOLOGICAL_OPERATION", [
+            filters.morphKernel ?? 3,
+            filters.morphOperation === "dilate" ? "dilate" : "erode",
+        ]]);
     }
 
     if (filters.convolutionEnabled)
@@ -2467,7 +2520,7 @@ const buildFilterOptions = (filters: FilterSettings | null): any => {
         const kernel = Filters.CONVOLUTION_PRESET(filters.convolutionPreset || "");
         if (kernel)
         {
-            processors.push(Filters.CONVOLUTION(kernel));
+            steps.push(["CONVOLUTION", [filters.convolutionPreset || ""]]);
         }
     }
 
@@ -2476,48 +2529,64 @@ const buildFilterOptions = (filters: FilterSettings | null): any => {
         const colourmap = Filters.COLORMAP_PRESET(filters.colourmapPreset || "");
         if (colourmap)
         {
-            processors.push(Filters.COLORMAP(colourmap, filters.colourmapCenter ?? 128));
+            steps.push(["COLORMAP", [filters.colourmapPreset || "", filters.colourmapCenter ?? 128]]);
         }
     }
 
     if (filters.pseudoColourEnabled)
     {
-        processors.push(
-            Filters.PSEUDOCOLOR(
+        steps.push(
+            ["PSEUDOCOLOR", [
                 filters.pseudoColourMode || "",
                 filters.pseudoColourRed ?? 1,
                 filters.pseudoColourGreen ?? 1,
                 filters.pseudoColourBlue ?? 1,
-            ),
+            ]],
         );
     }
 
     if (filters.globalPcaEnabled)
     {
-        processors.push(Filters.GLOBAL_PCA_COLOR(filters.pcaMode || "", filters.pcaHue ?? 0));
+        steps.push(["GLOBAL_PCA_COLOR", [filters.pcaMode || "", filters.pcaHue ?? 0]]);
     }
 
     if (filters.colourReplaceEnabled)
     {
-        processors.push(
-            Filters.COLOR_REPLACE(
+        steps.push(
+            ["COLOR_REPLACE", [
                 filters.colourReplaceSource || "#ffffff",
                 filters.colourReplaceTarget || "#ffffff",
                 filters.colourReplaceTolerance ?? 24,
                 filters.colourReplaceBlend ?? 1,
                 filters.colourReplacePreserveLum ?? false,
-            ),
+            ]],
         );
     }
 
-    appendMappedProcessors(processors, filters, altFilterMappings);
+    appendMappedFilters(steps, filters, altFilterMappings);
 
-    if (processors.length === 0)
+    const key = JSON.stringify(steps);
+    if (key === previousKey)
     {
-        return { filters: [], loadMode: "sync" };
+        return null;
     }
 
-    return { filters: { processors }, loadMode: "sync" };
+    const processors = batchFilterProcessors(steps.map(([name, args]) => {
+        if (name === "MORPHOLOGICAL_OPERATION")
+        {
+            args = [args[0], args[1] === "dilate" ? Math.max : Math.min];
+        }
+        else if (name === "CONVOLUTION")
+        {
+            args = [Filters.CONVOLUTION_PRESET(args[0])];
+        }
+        else if (name === "COLORMAP")
+        {
+            args = [Filters.COLORMAP_PRESET(args[0]), args[1]];
+        }
+        return (Filters[name] as (...values: any[]) => FilterProcessor)(...args);
+    }));
+    return { key, options: { filters: processors.length ? { processors } : [], loadMode: "sync" } };
 };
 
 declare global

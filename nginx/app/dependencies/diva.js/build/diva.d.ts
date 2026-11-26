@@ -44,6 +44,7 @@ export declare class Diva extends EventTarget {
     private filterViewer;
     private filterViewerElement;
     private filterOptions;
+    private appliedPixelFilterKey;
     private filterViewerFlipped;
     private filterAccessBlocked;
     private currentFilterSourceKey;
@@ -56,6 +57,7 @@ export declare class Diva extends EventTarget {
     private readonly handlePageChangeBound;
     private readonly handleAnnotationSelectBound;
     private readonly handlePageLoadedBound;
+    private readonly handlePreviewAnnotationsBound;
     private readonly handleZoomChangeBound;
     private readonly handleLoadingChangeBound;
     private readonly handleStaticImageCorsFallbackBound;
@@ -67,6 +69,8 @@ export declare class Diva extends EventTarget {
     private readonly pagesByLabel;
     private readonly manifestAnnotationsByCanvas;
     private readonly apiAnnotationsByCanvas;
+    private readonly manifestAnnotationIndex;
+    private readonly apiAnnotationIndex;
     private readonly clearedAnnotationCanvases;
     private readonly annotationImageServicesByCanvas;
     private annotationSelectionEnabled;
@@ -115,6 +119,7 @@ export declare class Diva extends EventTarget {
     private initialPageFlag;
     private getConnectedRoot;
     private bindPorts;
+    private invalidateSources;
     private ensureMainViewer;
     private copyPage;
     private effectiveAnnotationsForCanvas;
@@ -218,6 +223,8 @@ export declare class Diva extends EventTarget {
     getImageRegionForAnnotation(annotationId: string): string | null;
     /**
      * Return an annotation body's textual or HTML value, if present.
+     * Multiple textual bodies are returned in source order, separated by blank
+     * lines. This returns source content, not sanitized inspector markup.
      */
     getAnnotationBody(annotationId: string): string | undefined;
     /**
@@ -434,6 +441,7 @@ export declare class Diva extends EventTarget {
     private toggleFullscreenFromUserActivation;
     private handlePageChange;
     private handleAnnotationSelect;
+    private handlePreviewAnnotations;
     private handlePageLoaded;
     private handleZoomChange;
     private handleLoadingChange;

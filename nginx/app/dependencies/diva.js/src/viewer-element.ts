@@ -1,4 +1,12 @@
-import type * as OpenSeadragonType from "openseadragon";
+import type OpenSeadragonType from "openseadragon";
+import {
+    annotationBodiesEqual,
+    type AnnotationBody,
+    annotationTooltipPreview,
+    annotationTooltipText,
+    isPlainTextBody,
+} from "./annotation-bodies";
+import { AnnotationIndex } from "./annotation-index";
 
 import {
     iiifImageRegionUrl,
@@ -15,6 +23,7 @@ type ViewerAnnotation = {
     id: string;
     text: string;
     html?: string;
+    bodies?: AnnotationBody[];
     imageService: string | null;
     shape: { kind: "rect" | "svg"; x?: number; y?: number; width?: number; height?: number; value?: string };
 };
@@ -24,6 +33,7 @@ const ZOOM_IN_FACTOR = 1.6;
 const ZOOM_OUT_FACTOR = 1 / ZOOM_IN_FACTOR;
 const PAGE_LABEL_TOP_PADDING_PX = 28;
 const PAGE_GAP_VIEWPORT_UNITS = 0.06;
+const PAGE_PREVIEW_BUFFER_VIEWPORTS = 2.5;
 
 let lazyImageObserver: IntersectionObserver | null = null;
 
@@ -172,12 +182,18 @@ class OsdViewer extends HTMLElement
     private pageWaiters: Map<number, Array<{ resolve: (item: any) => void; reject: (error: Error) => void }>> =
         new Map();
     private pageOverlayElements: Map<number, HTMLDivElement> = new Map();
+    private previewLayer: HTMLDivElement | null = null;
+    private pagePreviews: Map<number, HTMLImageElement> = new Map();
+    private previewAnnotationIndexes: Set<number> = new Set();
     private annotationData: Map<string, ViewerAnnotation[]> = new Map();
+    private readonly annotationIndex = new AnnotationIndex<ViewerAnnotation>();
+    private readonly pageIndexesByCanvas = new Map<string, number[]>();
     private annotationOverlayElements: Map<number, HTMLDivElement> = new Map();
     private annotationsVisible = true;
     private annotationSelectionEnabled = true;
     private selectedAnnotationId: string | null = null;
     private annotationPanel: HTMLElement | null = null;
+    private panelAnnotation: ViewerAnnotation | null = null;
     private annotationPanelIgnoreCloseUntil = 0;
     private targetIndex: number | null = null;
     private initialPageIndex = 0;
@@ -212,6 +228,11 @@ class OsdViewer extends HTMLElement
 
     connectedCallback(): void
     {
+        this.rebuildCanvasPageIndexes();
+        this.annotationIndex.clear();
+        this.annotationData.forEach((annotations, canvasId) =>
+            this.annotationIndex.set(canvasId, annotations, (annotation) => annotation.id)
+        );
         this.style.display = "block";
         this.style.position = "relative";
         if (!this.container)
@@ -257,6 +278,11 @@ class OsdViewer extends HTMLElement
 
     disconnectedCallback(): void
     {
+        this.clearPagePreviews();
+        this.previewLayer?.remove();
+        this.previewLayer = null;
+        this.annotationIndex.clear();
+        this.pageIndexesByCanvas.clear();
         this.cancelLoads();
         if (this.loadingTimer !== null)
         {
@@ -342,6 +368,15 @@ class OsdViewer extends HTMLElement
             viewer.addHandler("pan", () => this.updateScrollbar());
             viewer.addHandler("zoom", () => this.updateScrollbar());
             viewer.addHandler("animation-finish", this.handleAnimationFinishBound);
+            const layer = document.createElement("div");
+            layer.className = "diva-page-previews";
+            layer.setAttribute("aria-hidden", "true");
+            layer.style.cssText = "position:absolute;inset:0;overflow:hidden;pointer-events:none";
+            // Under the drawer, not an OSD overlay: real tiles progressively
+            // cover the thumbnail without obscuring pixels or pointer events.
+            viewer.canvas.prepend(layer);
+            this.previewLayer = layer;
+            viewer.addHandler("update-viewport", () => this.updatePagePreviews());
         }
     }
 
@@ -372,7 +407,9 @@ class OsdViewer extends HTMLElement
         }
 
         this.annotationData.clear();
+        this.annotationIndex.clear();
         this.tileSources = tileSources.slice();
+        this.rebuildCanvasPageIndexes();
         this.resourceId = resourceId;
         this.initialPageIndex =
             Number.isInteger(initialPageIndex) && initialPageIndex >= 0 && initialPageIndex < tileSources.length
@@ -393,13 +430,28 @@ class OsdViewer extends HTMLElement
         {
             return;
         }
+        const previous = this.annotationData.get(canvasId);
+        if (
+            previous?.length === annotations.length && annotations.every((annotation, index) => {
+                const old = previous[index];
+                return old.id === annotation.id && old.text === annotation.text && old.html === annotation.html
+                    && annotationBodiesEqual(old.bodies, annotation.bodies)
+                    && old.imageService === annotation.imageService && old.shape.kind === annotation.shape.kind
+                    && old.shape.x === annotation.shape.x && old.shape.y === annotation.shape.y
+                    && old.shape.width === annotation.shape.width && old.shape.height === annotation.shape.height
+                    && old.shape.value === annotation.shape.value;
+            })
+        )
+        {
+            return;
+        }
+        if (this.panelAnnotation && previous?.includes(this.panelAnnotation))
+        {
+            this.closeAnnotationPanel();
+        }
         this.annotationData.set(canvasId, annotations);
-        this.tileSources.forEach((source, index) => {
-            if ((source as any).canvasId === canvasId)
-            {
-                this.addOrUpdateAnnotationOverlay(index);
-            }
-        });
+        this.annotationIndex.set(canvasId, annotations, (annotation) => annotation.id);
+        this.pageIndexesByCanvas.get(canvasId)?.forEach((index) => this.addOrUpdateAnnotationOverlay(index));
     }
 
     public setAnnotationsVisible(visible: boolean): void
@@ -448,40 +500,66 @@ class OsdViewer extends HTMLElement
                 group.classList.toggle("is-selected", group.dataset.annotationId === annotationId);
             });
         });
-        for (const annotations of this.annotationData.values())
+        const found = this.findAnnotation(annotationId);
+        if (found)
         {
-            const annotation = annotations.find((candidate) => candidate.id === annotationId);
-            if (annotation)
-            {
-                const group = Array.from(this.annotationOverlayElements.values())
-                    .map((element) =>
-                        element.querySelector<SVGGElement>(`g[data-annotation-id="${CSS.escape(annotationId)}"]`)
-                    )
-                    .find((candidate): candidate is SVGGElement => candidate !== null);
-                this.openAnnotationPanel(annotation, group);
-                return;
-            }
+            const group = Array.from(this.annotationOverlayElements.values())
+                .map((element) =>
+                    element.querySelector<SVGGElement>(`g[data-annotation-id="${CSS.escape(annotationId)}"]`)
+                )
+                .find((candidate): candidate is SVGGElement => candidate !== null);
+            this.openAnnotationPanel(found.annotation, group);
         }
     }
 
     public getImageRegionForAnnotation(annotationId: string): string | null
     {
-        for (const [canvasId, annotations] of this.annotationData)
+        const found = this.findAnnotation(annotationId);
+        if (found)
         {
-            const annotation = annotations.find((candidate) => candidate.id === annotationId);
-            if (!annotation)
-            {
-                continue;
-            }
-            const index = this.tileSources.findIndex((source) => (source as any).canvasId === canvasId);
-            const group = index >= 0
+            const index = this.pageIndexesByCanvas.get(found.canvasId)?.[0];
+            const group = index !== undefined
                 ? this.annotationOverlayElements.get(index)?.querySelector<SVGGElement>(
                     `g[data-annotation-id="${CSS.escape(annotationId)}"]`,
                 ) ?? undefined
                 : undefined;
-            return this.annotationExtractUrl(annotation, group);
+            return this.annotationExtractUrl(found.annotation, group);
         }
         return null;
+    }
+
+    private findAnnotation(annotationId: string): { canvasId: string; annotation: ViewerAnnotation } | undefined
+    {
+        let found: { canvasId: string; annotation: ViewerAnnotation } | undefined;
+        let rank = Infinity;
+        this.annotationIndex.entries(annotationId)?.forEach((annotation, canvasId) => {
+            const candidateRank = this.annotationIndex.rank(canvasId);
+            if (candidateRank < rank)
+            {
+                rank = candidateRank;
+                found = { canvasId, annotation };
+            }
+        });
+        return found;
+    }
+
+    private rebuildCanvasPageIndexes(): void
+    {
+        this.pageIndexesByCanvas.clear();
+        this.tileSources.forEach((source, index) => {
+            const canvasId = (source as TileSourceDescriptor & { canvasId?: string }).canvasId;
+            if (typeof canvasId !== "string")
+            {
+                return;
+            }
+            let indexes = this.pageIndexesByCanvas.get(canvasId);
+            if (!indexes)
+            {
+                indexes = [];
+                this.pageIndexesByCanvas.set(canvasId, indexes);
+            }
+            indexes.push(index);
+        });
     }
 
     public setTileSourceResolver(resolver: TileSourceResolver): void
@@ -559,6 +637,7 @@ class OsdViewer extends HTMLElement
         }
         this.cancelLoads();
         this.tileSources = tileSources;
+        this.rebuildCanvasPageIndexes();
         this.initialPageIndex =
             Number.isInteger(initialPageIndex) && initialPageIndex >= 0 && initialPageIndex < tileSources.length
                 ? initialPageIndex
@@ -569,6 +648,7 @@ class OsdViewer extends HTMLElement
         this.loadingIndexes.clear();
         this.unavailableIndexes.clear();
         this.loadedItems.clear();
+        this.clearPagePreviews();
         this.clearPageOverlays();
         this.clearAnnotationOverlays();
         this.targetIndex = tileSources.length > 0 ? this.initialPageIndex : null;
@@ -671,6 +751,146 @@ class OsdViewer extends HTMLElement
         }
     }
 
+    public setPagePreviewPolicies(policies: Array<{ sourceId: string; crossOrigin: string | null }>): void
+    {
+        const changed = new Map(policies.map(policy => [policy.sourceId, policy.crossOrigin]));
+        this.tileSources.forEach((source, index) => {
+            if (source.preview && changed.has(source.sourceId))
+            {
+                source.preview = { ...source.preview, crossOrigin: changed.get(source.sourceId)! };
+                this.removePagePreview(index);
+            }
+        });
+        this.updatePagePreviews();
+    }
+
+    private removePagePreview(index: number): void
+    {
+        const image = this.pagePreviews.get(index);
+        if (image)
+        {
+            image.onload = null;
+            image.onerror = null;
+            image.removeAttribute("src");
+            image.remove();
+            this.pagePreviews.delete(index);
+        }
+    }
+
+    private clearPagePreviews(): void
+    {
+        this.pagePreviews.forEach((_image, index) => this.removePagePreview(index));
+        this.previewAnnotationIndexes.clear();
+    }
+
+    private updatePagePreviews(): void
+    {
+        const viewport = this.viewer?.viewport;
+        if (!viewport || !this.previewLayer || !this.isViewportInitialized)
+        {
+            return;
+        }
+        const bounds = viewport.getBounds(true);
+        const buffer = bounds.height * PAGE_PREVIEW_BUFFER_VIEWPORTS;
+        const range = this.indicesForRange(Math.max(0, bounds.y - buffer), bounds.y + bounds.height + buffer);
+        this.pagePreviews.forEach((_image, index) => {
+            if (!range || index < range[0] || index > range[1])
+            {
+                this.removePagePreview(index);
+            }
+        });
+        if (!range)
+        {
+            return;
+        }
+        const annotationIndexes: number[] = [];
+        for (let index = range[0]; index <= range[1]; index += 1)
+        {
+            const source = this.tileSources[index];
+            const preview = source?.preview;
+            if (
+                !preview?.url || !preview.crossOrigin || this.unavailableIndexes.has(index)
+                || (source.isStatic && preview.url === source.url)
+            )
+            {
+                this.removePagePreview(index);
+                continue;
+            }
+            let image = this.pagePreviews.get(index);
+            if (!this.previewAnnotationIndexes.has(index))
+            {
+                this.previewAnnotationIndexes.add(index);
+                annotationIndexes.push(index);
+            }
+            const item = this.loadedItems.get(index);
+            // A page already rendered at the current viewport needs no new
+            // thumbnail request. Retain nearby images for subsequent zooms.
+            if (!image && item?.getFullyLoaded())
+            {
+                continue;
+            }
+            if (!image)
+            {
+                image = document.createElement("img");
+                image.className = "diva-page-preview";
+                image.dataset.pageIndex = String(index);
+                image.alt = "";
+                image.draggable = false;
+                image.style.cssText = "position:absolute;object-fit:contain;pointer-events:none";
+                // Match the sidebar: anonymous thumbnails use normal <img>
+                // loading; credentialed previews must not downgrade on error.
+                if (preview.crossOrigin === "use-credentials")
+                {
+                    image.crossOrigin = "use-credentials";
+                }
+                const current = image;
+                let fallback = false;
+                image.onerror = () => {
+                    if (this.pagePreviews.get(index) !== current)
+                    {
+                        return;
+                    }
+                    if (
+                        !fallback && preview.crossOrigin === "anonymous" && preview.fallbackUrl
+                        && preview.fallbackUrl !== preview.url
+                        && !(source.isStatic && preview.fallbackUrl === source.url)
+                    )
+                    {
+                        fallback = true;
+                        current.src = preview.fallbackUrl;
+                    }
+                    else
+                    {
+                        current.dataset.failed = "true";
+                        current.hidden = true;
+                    }
+                };
+                this.pagePreviews.set(index, image);
+                this.previewLayer.appendChild(image);
+                image.src = preview.url;
+            }
+            const position = viewport.pixelFromPoint(
+                new OpenSeadragon.Point(this.pageXOffsets[index] || 0, this.pageOffsets[index] || 0),
+                true,
+            );
+            const size = viewport.deltaPixelsFromPoints(new OpenSeadragon.Point(1, this.pageHeights[index] || 1), true);
+            image.style.left = `${position.x}px`;
+            image.style.top = `${position.y}px`;
+            image.style.width = `${size.x}px`;
+            image.style.height = `${size.y}px`;
+            // After drawing completes, hide the underlay so genuinely
+            // transparent image regions do not reveal the thumbnail.
+            image.hidden = image.dataset.failed === "true" || Boolean(item?.getFullyLoaded() && !item.needsDraw());
+        }
+        if (annotationIndexes.length > 0)
+        {
+            this.emitCustomEvent("diva-preview-annotations-requested", {
+                indexes: annotationIndexes,
+                resourceId: this.resourceId,
+            });
+        }
+    }
+
     private ensurePageLoaded(index: number): void
     {
         if (index < 0 || index >= this.tileSources.length || index >= this.pageOffsets.length)
@@ -753,6 +973,16 @@ class OsdViewer extends HTMLElement
                 item.setHeight(currentHeight, true);
                 this.loadedIndexes.add(index);
                 this.loadedItems.set(index, item);
+                item.addHandler("fully-loaded-change", () => {
+                    // OSD can change this flag on its final update without
+                    // drawing another frame. Recheck after the current draw.
+                    requestAnimationFrame(() => {
+                        if (token === this.loadToken && this.loadedItems.get(index) === item)
+                        {
+                            this.updatePagePreviews();
+                        }
+                    });
+                });
                 this.resolvePageWaiters(index, item);
                 this.addOrUpdatePageOverlay(index);
                 this.addOrUpdateAnnotationOverlay(index);
@@ -1089,7 +1319,7 @@ class OsdViewer extends HTMLElement
             item.setWidth(1, true);
             item.setHeight(height, true);
             this.addOrUpdatePageOverlay(index);
-            this.addOrUpdateAnnotationOverlay(index);
+            this.positionAnnotationOverlay(index);
         });
     }
 
@@ -1101,6 +1331,7 @@ class OsdViewer extends HTMLElement
         }
 
         let element = this.pageOverlayElements.get(index);
+        const isNew = !element;
         const isRightAligned = index % 2 === 0;
         if (!element)
         {
@@ -1124,12 +1355,16 @@ class OsdViewer extends HTMLElement
 
         const xOffset = (this.pageXOffsets[index] || 0) + (isRightAligned ? 1 : 0);
         const yOffset = this.pageOffsets[index] || 0;
-        this.removeOverlay(element);
-        this.viewer.addOverlay({
-            element,
-            location: new OpenSeadragon.Point(xOffset, yOffset),
-            placement: isRightAligned ? OpenSeadragon.Placement.BOTTOM_RIGHT : OpenSeadragon.Placement.BOTTOM_LEFT,
-        });
+        const location = new OpenSeadragon.Point(xOffset, yOffset);
+        const placement = isRightAligned ? OpenSeadragon.Placement.BOTTOM_RIGHT : OpenSeadragon.Placement.BOTTOM_LEFT;
+        if (isNew)
+        {
+            this.viewer.addOverlay({ element, location, placement });
+        }
+        else
+        {
+            this.viewer.updateOverlay(element, location, placement);
+        }
     }
 
     private clearPageOverlays(): void
@@ -1146,6 +1381,7 @@ class OsdViewer extends HTMLElement
         const canvasId = (this.tileSources[index] as any)?.canvasId;
         const annotations = typeof canvasId === "string" ? this.annotationData.get(canvasId) : undefined;
         let element = this.annotationOverlayElements.get(index);
+        const isNew = !element;
         if (!annotations || annotations.length === 0)
         {
             if (element)
@@ -1163,14 +1399,20 @@ class OsdViewer extends HTMLElement
             this.annotationOverlayElements.set(index, element);
         }
         element.classList.toggle("is-hidden", !this.annotationsVisible);
+        this.buildAnnotationOverlayContent(element, annotations);
+        this.positionAnnotationOverlay(index, isNew);
+    }
+
+    private buildAnnotationOverlayContent(element: HTMLElement, annotations: ViewerAnnotation[]): void
+    {
         const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        svg.setAttribute("viewBox", `0 0 ${this.pageWidth(index)} ${this.pageHeightPixels(index)}`);
         svg.setAttribute("preserveAspectRatio", "none");
         svg.setAttribute("width", "100%");
         svg.setAttribute("height", "100%");
         const tooltip = document.createElement("div");
         tooltip.className = "diva-annotation-tooltip";
         tooltip.setAttribute("role", "tooltip");
+        tooltip.dir = "auto";
         annotations.forEach((annotation) => {
             const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
             group.setAttribute("data-annotation-id", annotation.id);
@@ -1179,19 +1421,55 @@ class OsdViewer extends HTMLElement
             if (annotation.text)
             {
                 group.setAttribute("aria-label", annotation.text);
+                let text: string | undefined;
+                let preview: string | undefined;
                 const showTooltip = (event?: MouseEvent): void => {
-                    const bounds = element!.getBoundingClientRect();
+                    const bounds = element.getBoundingClientRect();
                     if (!this.annotationsVisible || !this.annotationSelectionEnabled)
+                    {
+                        tooltip.hidden = true;
+                        return;
+                    }
+                    // Resolve once, on first interaction, rather than parsing
+                    // every annotation body during overlay/layout construction.
+                    text ??= annotationTooltipText(
+                        annotation.bodies ?? [{ value: annotation.html || annotation.text }],
+                        html => this.sanitizeAnnotationHtml(html),
+                    );
+                    preview ??= annotationTooltipPreview(text);
+                    group.setAttribute("aria-label", text || "Annotation");
+                    if (!preview)
                     {
                         tooltip.hidden = true;
                         return;
                     }
                     const x = event ? event.clientX - bounds.left : bounds.width / 2;
                     const y = event ? event.clientY - bounds.top : bounds.height / 2;
-                    tooltip.textContent = annotation.text;
+                    const viewport = this.getBoundingClientRect();
+                    tooltip.textContent = preview;
+                    tooltip.style.maxWidth = `min(36rem, ${Math.max(0, viewport.width - 16)}px)`;
                     tooltip.style.left = `${x}px`;
                     tooltip.style.top = `${y}px`;
                     tooltip.hidden = false;
+                    // A multi-line preview above a pointer near the top edge
+                    // must not disappear outside the visible viewer.
+                    const previewBounds = tooltip.getBoundingClientRect();
+                    const dx = Math.max(
+                        viewport.left + 8 - previewBounds.left,
+                        Math.min(0, viewport.right - 8 - previewBounds.right),
+                    );
+                    const dy = Math.max(
+                        viewport.top + 8 - previewBounds.top,
+                        Math.min(0, viewport.bottom - 8 - previewBounds.bottom),
+                    );
+                    if (dx !== 0)
+                    {
+                        tooltip.style.left = `${x + dx}px`;
+                    }
+                    if (dy !== 0)
+                    {
+                        tooltip.style.top = `${y + dy}px`;
+                    }
                 };
                 group.addEventListener("mouseenter", showTooltip);
                 group.addEventListener("mousemove", showTooltip);
@@ -1248,16 +1526,40 @@ class OsdViewer extends HTMLElement
         });
         tooltip.hidden = true;
         element.replaceChildren(svg, tooltip);
-        this.removeOverlay(element);
-        this.viewer.addOverlay({
-            element,
-            location: new OpenSeadragon.Rect(
-                this.pageXOffsets[index] || 0,
-                this.pageOffsets[index] || 0,
-                1,
-                this.pageHeights[index] || 1,
-            ),
-        });
+    }
+
+    private positionAnnotationOverlay(index: number, add = false): void
+    {
+        const element = this.annotationOverlayElements.get(index);
+        if (!this.viewer || !element)
+        {
+            return;
+        }
+        // Image dimensions can become available after initial layout. Updating
+        // the coordinate system does not require rebuilding selector content.
+        element.querySelector("svg")?.setAttribute(
+            "viewBox",
+            `0 0 ${this.pageWidth(index)} ${this.pageHeightPixels(index)}`,
+        );
+        const tooltip = element.querySelector<HTMLElement>(".diva-annotation-tooltip");
+        if (tooltip)
+        {
+            tooltip.hidden = true;
+        }
+        const location = new OpenSeadragon.Rect(
+            this.pageXOffsets[index] || 0,
+            this.pageOffsets[index] || 0,
+            1,
+            this.pageHeights[index] || 1,
+        );
+        if (add)
+        {
+            this.viewer.addOverlay({ element, location });
+        }
+        else
+        {
+            this.viewer.updateOverlay(element, location);
+        }
     }
 
     private pageWidth(index: number): number
@@ -1333,6 +1635,7 @@ class OsdViewer extends HTMLElement
 
     private clearAnnotationOverlays(): void
     {
+        this.closeAnnotationPanel();
         this.clearOverlays(this.annotationOverlayElements);
     }
 
@@ -1406,6 +1709,7 @@ class OsdViewer extends HTMLElement
         {
             return;
         }
+        this.panelAnnotation = annotation;
         this.selectedAnnotationId = annotation.id;
         this.annotationOverlayElements.forEach((element) => {
             element.querySelectorAll<SVGGElement>("g[data-annotation-id]").forEach((group) => {
@@ -1521,7 +1825,28 @@ class OsdViewer extends HTMLElement
             content.append(previewControls, previewFrame);
             window.requestAnimationFrame(updatePreviewLayout);
         }
-        content.appendChild(this.sanitizeAnnotationHtml(annotation.html || annotation.text));
+        // Parse each body in isolation: malformed markup in one fragment must
+        // not consume later bodies. Explicit plain text is never parsed as HTML.
+        for (const body of annotation.bodies ?? [{ value: annotation.html || annotation.text }])
+        {
+            const section = document.createElement("div");
+            section.className = "diva-annotation-body";
+            section.dir = "auto";
+            if (body.language)
+            {
+                section.lang = body.language;
+            }
+            if (isPlainTextBody(body))
+            {
+                section.style.whiteSpace = "pre-wrap";
+                section.textContent = body.value;
+            }
+            else
+            {
+                section.appendChild(this.sanitizeAnnotationHtml(body.value));
+            }
+            content.appendChild(section);
+        }
         if (imageLink)
         {
             content.appendChild(imageLink);
@@ -1619,9 +1944,11 @@ class OsdViewer extends HTMLElement
 
     private closeAnnotationPanel(): void
     {
+        this.panelAnnotation = null;
         if (this.annotationPanel)
         {
             this.annotationPanel.hidden = true;
+            this.annotationPanel.replaceChildren();
         }
     }
 
@@ -1668,6 +1995,16 @@ class OsdViewer extends HTMLElement
                 return;
             }
             const element = document.createElement(tag);
+            const direction = node.getAttribute("dir")?.toLowerCase();
+            if (direction === "ltr" || direction === "rtl" || direction === "auto")
+            {
+                element.setAttribute("dir", direction);
+            }
+            const language = node.getAttribute("lang");
+            if (language)
+            {
+                element.setAttribute("lang", language);
+            }
             if (tag === "a")
             {
                 const href = node.getAttribute("href");
@@ -1848,9 +2185,10 @@ class OsdViewer extends HTMLElement
         return Array.from({ length: end - start + 1 }, (_value, offset) => start + offset);
     }
 
-    public isPageLoaded(index: number, sourceId: string): boolean
+    public isPageLoaded(index: number, sourceId: string, resourceId: string): boolean
     {
-        return this.tileSources[index]?.sourceId === sourceId && this.loadedIndexes.has(index);
+        return this.resourceId === resourceId && this.tileSources[index]?.sourceId === sourceId
+            && this.loadedIndexes.has(index);
     }
 
     public next(): void

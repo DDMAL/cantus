@@ -1,4 +1,4 @@
-module View.Icons exposing (close, downloadSelection, fromFullscreen, hideAnnotations, hideSidebar, info, nextPage, openingPageView, pageViewOpen, prevPage, reset, scrollingPageView, shiftLeft, shiftRight, showAnnotations, showCollection, showSidebar, toFullscreen, zoomIn, zoomOut)
+module View.Icons exposing (close, downloadSelection, fromFullscreen, hideAnnotations, hideSidebar, info, logout, nextPage, openingPageView, pageViewOpen, prevPage, reset, scrollingPageView, shiftLeft, shiftRight, showAnnotations, showCollection, showSidebar, toFullscreen, zoomIn, zoomOut)
 
 import Html exposing (Html)
 import Svg exposing (svg)
@@ -50,6 +50,14 @@ info =
     makeSvgIcon
         { viewBox = "0 0 512 512"
         , path = "M256 48a208 208 0 1 1 0 416 208 208 0 1 1 0-416zm0 464A256 256 0 1 0 256 0a256 256 0 1 0 0 512zM216 336c-13.3 0-24 10.7-24 24s10.7 24 24 24h80c13.3 0 24-10.7 24-24s-10.7-24-24-24h-8V248c0-13.3-10.7-24-24-24H216c-13.3 0-24 10.7-24 24s10.7 24 24 24h24v64H216zm40-144a32 32 0 1 0 0-64 32 32 0 1 0 0 64z"
+        }
+
+
+logout : Html msg
+logout =
+    makeSvgIcon
+        { viewBox = "0 0 512 512"
+        , path = "M336 352c97.2 0 176-78.8 176-176S433.2 0 336 0S160 78.8 160 176c0 18.7 2.9 36.8 8.3 53.7L7 391c-4.5 4.5-7 10.6-7 17v80c0 13.3 10.7 24 24 24h80c13.3 0 24-10.7 24-24V448h40c13.3 0 24-10.7 24-24V384h40c6.4 0 12.5-2.5 17-7l33.3-33.3c16.9 5.4 35 8.3 53.7 8.3zM376 96a40 40 0 1 1 0 80 40 40 0 1 1 0-80z"
         }
 
 

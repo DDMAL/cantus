@@ -1,15 +1,16 @@
 module Model exposing (CollectionState, ContentsView(..), Model, Page, PageImage, ResourceResponse(..), Response(..), SidebarState(..), ViewMode(..), currentManifest, getPageAt, manifestToPages, pageViewStartIndex, primaryImage)
 
+import Annotation
 import Auth
 import Dict exposing (Dict)
 import Filters exposing (Filters)
-import IIIF.Annotation as IIIFAnnotation
 import IIIF.Auth as IIIFAuth
 import IIIF.Image exposing (createImageAddress, thumbnailUrlFromInfo)
 import IIIF.Language exposing (Language, extractLabelFromLanguageMap)
 import IIIF.Presentation exposing (AnnotationSource, Canvas, IIIFCollection, IIIFManifest, Image, ImageType(..), canvasAspect, canvasLabel, toCanvases)
 import Json.Decode as Decode
 import Json.Encode as Encode
+import RangeIndex exposing (Indexes)
 import Set exposing (Set)
 import Utilities exposing (find, isNothing)
 
@@ -40,7 +41,7 @@ type alias Model =
     , pages : List Page
     , selectedIndex : Maybe Int
     , selectedRangeId : Maybe String
-    , rangeIndexMap : Dict String (Maybe Int)
+    , rangeIndexes : Indexes
     , thumbsInstantScroll : Bool
     , pendingThumbScroll : Maybe Int
     , pendingPublicResource : Maybe String
@@ -61,6 +62,7 @@ type alias Model =
     , mobileSidebarOpen : Bool
     , isMobile : Bool
     , showTitle : Bool
+    , showLogoutButton : Bool
     , isViewerLoading : Bool
     , response : Response
     , sidebarWidth : Int
@@ -78,7 +80,8 @@ type alias Model =
     , annotationsVisible : Bool
     , annotationSources : Dict String (List AnnotationSource)
     , annotationLoading : Set String
-    , annotationsByCanvas : Dict String (List IIIFAnnotation.Annotation)
+    , annotationGeneration : Int
+    , annotationsByCanvas : Dict String (List Annotation.WithBodies)
     }
 
 
@@ -184,12 +187,7 @@ pageViewStartIndex viewMode shiftByOne index =
 
 primaryImage : Page -> Maybe PageImage
 primaryImage page =
-    case find .isPrimary page.images of
-        Just image ->
-            Just image
-
-        Nothing ->
-            List.head page.images
+    primaryImageFromList page.images
 
 
 canvasThumbnailUrl : List PageImage -> Canvas -> String
@@ -199,17 +197,9 @@ canvasThumbnailUrl images canvas =
             thumbnailUrlForImage thumbnail
 
         Nothing ->
-            case List.filter .isPrimary images |> List.head of
-                Just image ->
-                    image.thumbUrl
-
-                Nothing ->
-                    case List.head images of
-                        Just image ->
-                            image.thumbUrl
-
-                        Nothing ->
-                            ""
+            primaryImageFromList images
+                |> Maybe.map .thumbUrl
+                |> Maybe.withDefault ""
 
 
 canvasToPage : Language -> Canvas -> Maybe Page
@@ -228,8 +218,7 @@ canvasToPage language canvas =
 
             fallbackThumbUrl =
                 images
-                    |> List.filter .isPrimary
-                    |> List.head
+                    |> primaryImageFromList
                     |> Maybe.map .thumbUrl
                     |> Maybe.withDefault ""
         in
@@ -286,6 +275,16 @@ iiifImageToPageImage language allImages image =
             Err error ->
                 Auth.Invalid (Decode.errorToString error)
     }
+
+
+primaryImageFromList : List PageImage -> Maybe PageImage
+primaryImageFromList images =
+    case find .isPrimary images of
+        Just image ->
+            Just image
+
+        Nothing ->
+            List.head images
 
 
 thumbnailUrlForImage : Image -> String

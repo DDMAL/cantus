@@ -23,6 +23,8 @@
 
 export type FilterProcessor = (context: CanvasRenderingContext2D, callback: () => void) => void;
 type PixelTransformInPlace = (r: number, g: number, b: number, a: number, out: number[]) => void;
+type PixelBufferTransform = (image: ImageData) => boolean;
+const pointwiseTransforms = new WeakMap<FilterProcessor, PixelBufferTransform>();
 type ResettableItem = {
     reset: () => void;
 };
@@ -57,6 +59,90 @@ export function setFilterOptions(viewer: any, options: FilterOptions): void
     {
         setOptions(viewer.filterPluginInstance, options || {});
     }
+}
+
+// Internal Page View optimization. Tile contexts have no clipping region.
+// Unknown/custom processors remain independent, including asynchronous ones.
+export function batchFilterProcessors(processors: FilterProcessor[]): FilterProcessor[]
+{
+    const result: FilterProcessor[] = [];
+    for (let start = 0; start < processors.length;)
+    {
+        let end = start;
+        while (end < processors.length && pointwiseTransforms.has(processors[end]))
+        {
+            end += 1;
+        }
+        if (end - start < 2)
+        {
+            result.push(processors[start]);
+            start += 1;
+        }
+        else
+        {
+            result.push(batchPointwiseProcessors(processors.slice(start, end)));
+            start = end;
+        }
+    }
+    return result;
+}
+
+function batchPointwiseProcessors(processors: FilterProcessor[]): FilterProcessor
+{
+    const transforms = processors.map(processor => pointwiseTransforms.get(processor) as PixelBufferTransform);
+    return (context, callback) => {
+        let batched = false;
+        let first = 0;
+        // Non-default drawing state can change even opaque pixels at every
+        // canvas boundary. Only the normal tile-context state can be batched.
+        if (
+            context.globalAlpha === 1 && context.globalCompositeOperation === "source-over"
+            && context.getTransform().isIdentity && (!context.filter || context.filter === "none")
+            && context.shadowColor === "rgba(0, 0, 0, 0)"
+        )
+        {
+            withImageData(context, (image) => {
+                batched = true;
+                for (let i = 3; i < image.data.length; i += 4)
+                {
+                    if (image.data[i] !== 255)
+                    {
+                        batched = false;
+                        break;
+                    }
+                }
+                // Transparent tiles keep the original premultiplication and
+                // canvas round-trips. Reuse this read for their first stage.
+                for (let i = 0; i < (batched ? transforms.length : 1); i += 1)
+                {
+                    transforms[i](image);
+                }
+                return true;
+            });
+            first = 1;
+        }
+        if (!batched)
+        {
+            for (let i = first; i < processors.length; i += 1)
+            {
+                processors[i](context, () => {});
+            }
+        }
+        callback();
+    };
+}
+
+function pointwiseProcessor(transform: PixelBufferTransform, batchable = true): FilterProcessor
+{
+    const processor: FilterProcessor = (context, callback) => {
+        withImageData(context, transform);
+        callback();
+    };
+    if (batchable)
+    {
+        pointwiseTransforms.set(processor, transform);
+    }
+    return processor;
 }
 
 function readImageDataFromContext(context: CanvasRenderingContext2D): ImageData
@@ -518,13 +604,24 @@ const boxBlur = (
     return output;
 };
 
-function applyPixelTransformInPlace(transform: PixelTransformInPlace): FilterProcessor
+function applyPixelTransformInPlace(transform: PixelTransformInPlace, batchable = true): FilterProcessor
 {
-    return function(context: CanvasRenderingContext2D, callback: () => void): void
+    return pointwiseProcessor(image => transformPixelBuffer(image, transform), batchable);
+}
+
+function transformPixelBuffer(image: ImageData, transform: PixelTransformInPlace): boolean
+{
+    const pixels = image.data;
+    const out = [0, 0, 0, 0];
+    for (let i = 0; i < pixels.length; i += 4)
     {
-        Filters._applyPixelTransformInPlace(context, transform);
-        callback();
-    };
+        transform(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3], out);
+        pixels[i] = out[0];
+        pixels[i + 1] = out[1];
+        pixels[i + 2] = out[2];
+        pixels[i + 3] = out[3];
+    }
+    return true;
 }
 
 function buildLuminance(data: Uint8ClampedArray, width: number, height: number): Uint8ClampedArray
@@ -540,17 +637,13 @@ function buildLuminance(data: Uint8ClampedArray, width: number, height: number):
 
 function withImageData(context: CanvasRenderingContext2D, handler: (imgData: ImageData) => boolean): void
 {
-    const width = context.canvas.width;
-    const height = context.canvas.height;
-    const scratchContext = Filters._ensureScratchContext(width, height);
-    scratchContext.clearRect(0, 0, width, height);
-    scratchContext.drawImage(context.canvas, 0, 0);
-    const imgData = scratchContext.getImageData(0, 0, width, height);
+    const imgData = readImageDataFromContext(context);
+    const scratchContext = Filters._scratchContext as CanvasRenderingContext2D;
     const didChange = handler(imgData);
     if (didChange)
     {
         scratchContext.putImageData(imgData, 0, 0);
-        context.clearRect(0, 0, width, height);
+        context.clearRect(0, 0, imgData.width, imgData.height);
         context.drawImage(Filters._scratchCanvas as HTMLCanvasElement, 0, 0);
     }
 }
@@ -913,43 +1006,61 @@ function applyPcaColor(imgData: ImageData, mode: string, hueDegrees: number = 0)
     const range2 = max2 - min2 || 1;
     const range3 = max3 - min3 || 1;
 
-    const toByte = (v: number, min: number, range: number) => clampByte(((v - min) / range) * 255);
+    applyPcaProjection(data, mode, pca, [min1, min2, min3], [range1, range2, range3], 0, 255, hueDegrees);
+}
 
-    for (let i = 0; i < data.length; i += 4)
+// Both paths use the same projection/output pass, but retain their own basis
+// statistics and normalization parameters. Keep subtraction/division/multiplication
+// in this order; algebraic fusion can change intermediate byte rounding.
+function applyPcaProjection(
+    data: Uint8ClampedArray,
+    mode: string,
+    basis: PcaBasis,
+    minima: number[],
+    divisors: number[],
+    offset: number,
+    scale: number,
+    hueDegrees: number,
+): void
+{
+    const mean = basis.mean;
+    const component = mode === "pca1" ? 0 : mode === "pca2" ? 1 : mode === "pca3" ? 2 : -1;
+    if (component >= 0)
     {
-        const r = data[i] - mean[0];
-        const g = data[i + 1] - mean[1];
-        const b = data[i + 2] - mean[2];
-        const c1 = r * v1[0] + g * v1[1] + b * v1[2];
-        const c2 = r * v2[0] + g * v2[1] + b * v2[2];
-        const c3 = r * v3[0] + g * v3[1] + b * v3[2];
-
-        if (mode === "pca1")
+        // Select once per tile; grayscale output needs only one projection.
+        const vector = basis.vectors[component];
+        const min = minima[component];
+        const divisor = divisors[component];
+        for (let i = 0; i < data.length; i += 4)
         {
-            const v = toByte(c1, min1, range1);
+            const r = data[i] - mean[0];
+            const g = data[i + 1] - mean[1];
+            const b = data[i + 2] - mean[2];
+            const projection = r * vector[0] + g * vector[1] + b * vector[2];
+            const v = clampByte(offset + ((projection - min) / divisor) * scale);
             data[i] = v;
             data[i + 1] = v;
             data[i + 2] = v;
         }
-        else if (mode === "pca2")
+    }
+    else
+    {
+        const v1 = basis.vectors[0];
+        const v2 = basis.vectors[1];
+        const v3 = basis.vectors[2];
+        const min1 = minima[0], min2 = minima[1], min3 = minima[2];
+        const divisor1 = divisors[0], divisor2 = divisors[1], divisor3 = divisors[2];
+        for (let i = 0; i < data.length; i += 4)
         {
-            const v = toByte(c2, min2, range2);
-            data[i] = v;
-            data[i + 1] = v;
-            data[i + 2] = v;
-        }
-        else if (mode === "pca3")
-        {
-            const v = toByte(c3, min3, range3);
-            data[i] = v;
-            data[i + 1] = v;
-            data[i + 2] = v;
-        }
-        else
-        {
-            data[i] = toByte(c1, min1, range1);
-            data[i + 1] = toByte(c2, min2, range2);
-            data[i + 2] = toByte(c3, min3, range3);
+            const r = data[i] - mean[0];
+            const g = data[i + 1] - mean[1];
+            const b = data[i + 2] - mean[2];
+            const c1 = r * v1[0] + g * v1[1] + b * v1[2];
+            const c2 = r * v2[0] + g * v2[1] + b * v2[2];
+            const c3 = r * v3[0] + g * v3[1] + b * v3[2];
+            data[i] = clampByte(offset + ((c1 - min1) / divisor1) * scale);
+            data[i + 1] = clampByte(offset + ((c2 - min2) / divisor2) * scale);
+            data[i + 2] = clampByte(offset + ((c3 - min3) / divisor3) * scale);
         }
     }
 
@@ -1076,57 +1187,21 @@ function basisFromRunningStats(stats: RunningPcaStats): PcaBasis | null
 
 function applyPcaColorWithBasis(imgData: ImageData, mode: string, basis: PcaBasis, hueDegrees: number): void
 {
-    const data = imgData.data;
-    const mean = basis.mean;
-    const v1 = basis.vectors[0];
-    const v2 = basis.vectors[1];
-    const v3 = basis.vectors[2];
     const sigma1 = Math.sqrt(Math.max(1e-6, basis.values[0]));
     const sigma2 = Math.sqrt(Math.max(1e-6, basis.values[1]));
     const sigma3 = Math.sqrt(Math.max(1e-6, basis.values[2]));
     const scale = 3;
 
-    const toByte = (component: number, sigma: number) => clampByte(128 + (component / (scale * sigma)) * 127);
-
-    for (let i = 0; i < data.length; i += 4)
-    {
-        const r = data[i] - mean[0];
-        const g = data[i + 1] - mean[1];
-        const b = data[i + 2] - mean[2];
-        const c1 = r * v1[0] + g * v1[1] + b * v1[2];
-        const c2 = r * v2[0] + g * v2[1] + b * v2[2];
-        const c3 = r * v3[0] + g * v3[1] + b * v3[2];
-
-        if (mode === "pca1")
-        {
-            const v = toByte(c1, sigma1);
-            data[i] = v;
-            data[i + 1] = v;
-            data[i + 2] = v;
-        }
-        else if (mode === "pca2")
-        {
-            const v = toByte(c2, sigma2);
-            data[i] = v;
-            data[i + 1] = v;
-            data[i + 2] = v;
-        }
-        else if (mode === "pca3")
-        {
-            const v = toByte(c3, sigma3);
-            data[i] = v;
-            data[i + 1] = v;
-            data[i + 2] = v;
-        }
-        else
-        {
-            data[i] = toByte(c1, sigma1);
-            data[i + 1] = toByte(c2, sigma2);
-            data[i + 2] = toByte(c3, sigma3);
-        }
-    }
-
-    applyHueRotationInPlace(data, hueDegrees);
+    applyPcaProjection(
+        imgData.data,
+        mode,
+        basis,
+        [0, 0, 0],
+        [scale * sigma1, scale * sigma2, scale * sigma3],
+        128,
+        127,
+        hueDegrees,
+    );
 }
 
 const noopFilter: FilterProcessor = (_context, callback) => {
@@ -1210,32 +1285,35 @@ function hsvToRGB(h: number, s: number, v: number): { r: number; g: number; b: n
     return { r: Math.floor(r * 255), g: Math.floor(g * 255), b: Math.floor(b * 255) };
 }
 
+function applyRgbLUT(lut: number[]): FilterProcessor
+{
+    const transform = (imgData: ImageData): boolean => {
+        const pixels = imgData.data;
+        // Assign directly to the clamped output, preserving its byte conversion
+        // rather than rounding or clamping the number[] LUT in advance.
+        for (let i = 0; i < pixels.length; i += 4)
+        {
+            pixels[i] = lut[pixels[i]];
+            pixels[i + 1] = lut[pixels[i + 1]];
+            pixels[i + 2] = lut[pixels[i + 2]];
+        }
+        return true;
+    };
+    return pointwiseProcessor(transform);
+}
+
 function applyChannelLUT(channel: number, lut: number[]): FilterProcessor
 {
-    if (channel === 0)
-    {
-        return applyPixelTransformInPlace((r: number, g: number, b: number, a: number, out: number[]) => {
-            out[0] = lut[r];
-            out[1] = g;
-            out[2] = b;
-            out[3] = a;
-        });
-    }
-    if (channel === 1)
-    {
-        return applyPixelTransformInPlace((r: number, g: number, b: number, a: number, out: number[]) => {
-            out[0] = r;
-            out[1] = lut[g];
-            out[2] = b;
-            out[3] = a;
-        });
-    }
-    return applyPixelTransformInPlace((r: number, g: number, b: number, a: number, out: number[]) => {
-        out[0] = r;
-        out[1] = g;
-        out[2] = lut[b];
-        out[3] = a;
-    });
+    const offset = channel === 0 ? 0 : channel === 1 ? 1 : 2;
+    const transform = (imgData: ImageData): boolean => {
+        const pixels = imgData.data;
+        for (let i = offset; i < pixels.length; i += 4)
+        {
+            pixels[i] = lut[pixels[i]];
+        }
+        return true;
+    };
+    return pointwiseProcessor(transform);
 }
 
 function ccChannel(channel: number, adjustment: number): FilterProcessor
@@ -1389,25 +1467,7 @@ export const Filters = {
     },
     _applyPixelTransformInPlace: function(context: CanvasRenderingContext2D, transform: PixelTransformInPlace): void
     {
-        const width = context.canvas.width;
-        const height = context.canvas.height;
-        const scratchContext = this._ensureScratchContext(width, height);
-        scratchContext.clearRect(0, 0, width, height);
-        scratchContext.drawImage(context.canvas, 0, 0);
-        const imgData = scratchContext.getImageData(0, 0, width, height);
-        const pixels = imgData.data;
-        const out = [0, 0, 0, 0];
-        for (let i = 0, pxl = pixels.length; i < pxl; i += 4)
-        {
-            transform(pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3], out);
-            pixels[i] = out[0];
-            pixels[i + 1] = out[1];
-            pixels[i + 2] = out[2];
-            pixels[i + 3] = out[3];
-        }
-        scratchContext.putImageData(imgData, 0, 0);
-        context.clearRect(0, 0, width, height);
-        context.drawImage(this._scratchCanvas as HTMLCanvasElement, 0, 0);
+        withImageData(context, image => transformPixelBuffer(image, transform));
     },
     THRESHOLDING: function(threshold: number): FilterProcessor
     {
@@ -1472,12 +1532,7 @@ export const Filters = {
         {
             precomputedBrightness[i] = i + adjustment;
         }
-        return applyPixelTransformInPlace((r: number, g: number, b: number, a: number, out: number[]) => {
-            out[0] = precomputedBrightness[r];
-            out[1] = precomputedBrightness[g];
-            out[2] = precomputedBrightness[b];
-            out[3] = a;
-        });
+        return applyRgbLUT(precomputedBrightness);
     },
     CC_RED: function(adjustment: number): FilterProcessor
     {
@@ -1502,12 +1557,7 @@ export const Filters = {
         {
             precomputedContrast[i] = i * adjustment;
         }
-        return applyPixelTransformInPlace((r: number, g: number, b: number, a: number, out: number[]) => {
-            out[0] = precomputedContrast[r];
-            out[1] = precomputedContrast[g];
-            out[2] = precomputedContrast[b];
-            out[3] = a;
-        });
+        return applyRgbLUT(precomputedContrast);
     },
     GAMMA: function(adjustment: number): FilterProcessor
     {
@@ -1520,12 +1570,7 @@ export const Filters = {
         {
             precomputedGamma[i] = Math.pow(i / 255, adjustment) * 255;
         }
-        return applyPixelTransformInPlace((r: number, g: number, b: number, a: number, out: number[]) => {
-            out[0] = precomputedGamma[r];
-            out[1] = precomputedGamma[g];
-            out[2] = precomputedGamma[b];
-            out[3] = a;
-        });
+        return applyRgbLUT(precomputedGamma);
     },
     GREYSCALE: function(): FilterProcessor
     {
@@ -1544,12 +1589,7 @@ export const Filters = {
         {
             precomputedInvert[i] = 255 - i;
         }
-        return applyPixelTransformInPlace((r: number, g: number, b: number, a: number, out: number[]) => {
-            out[0] = precomputedInvert[r];
-            out[1] = precomputedInvert[g];
-            out[2] = precomputedInvert[b];
-            out[3] = a;
-        });
+        return applyRgbLUT(precomputedInvert);
     },
     MORPHOLOGICAL_OPERATION: function(kernelSize: number, comparator: (a: number, b: number) => number): FilterProcessor
     {
@@ -1620,6 +1660,7 @@ export const Filters = {
             }
             resampledCmap[i] = cmap[position];
         }
+        // Caller-supplied tables can throw; retain their original stage boundary.
         return applyPixelTransformInPlace((r: number, g: number, b: number, _a: number, out: number[]) => {
             const v = (r + g + b) / 3 | 0;
             const c = resampledCmap[v];
@@ -1627,7 +1668,7 @@ export const Filters = {
             out[1] = c[1];
             out[2] = c[2];
             out[3] = 255;
-        });
+        }, false);
     },
     COLORMAP_PRESET: function(preset: string): number[][] | null
     {
