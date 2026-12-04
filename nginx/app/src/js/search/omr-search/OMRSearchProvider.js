@@ -35,31 +35,39 @@ export default Marionette.Object.extend({
     searchPlugins: [
         {
             name: 'neume-search',
+            unavailableReason: 'Neume search is not available for this manuscript',
             fields: [
                 {
                     name: 'Neume',
-                    type: 'neume_names'
+                    type: 'neume_names',
+                    placeholder: 'e.g. punctum clivis'
                 }
             ]
         },
         {
             name: 'pitch-search',
+            unavailableReason: 'Pitch search is not available for this manuscript',
             fields: [
                 {
                     name: 'Pitch',
-                    type: 'pitch_names'
-                },
-                {
-                    name: 'Pitch (invariant)',
-                    type: 'pitch_names_transposed'
+                    type: 'pitch_names',
+                    placeholder: 'e.g. c d e',
+                    variant: {
+                        label: 'Include transpositions',
+                        tooltip: 'Also finds the pattern on other notes (c d e → d e f, e f g, …).\n' +
+                            'Half steps may fall in different places.',
+                        type: 'pitch_names_transposed'
+                    }
                 },
                 {
                     name: 'Contour',
-                    type: 'contour'
+                    type: 'contour',
+                    placeholder: 'e.g. u d r'
                 },
                 {
                     name: 'Interval',
-                    type: 'intervals'
+                    type: 'intervals',
+                    placeholder: 'e.g. u2 d3 r'
                 }
             ]
         }
@@ -76,10 +84,18 @@ export default Marionette.Object.extend({
 
         this.fields = [];
 
+        // List every field, disabling those whose plugin is not activated
         _.forEach(this.searchPlugins, function (plugin)
         {
-            if (manuscriptModel.isPluginActivated(plugin.name))
-                this.fields.push.apply(this.fields, plugin.fields);
+            var activated = manuscriptModel.isPluginActivated(plugin.name);
+
+            _.forEach(plugin.fields, function (field)
+            {
+                this.fields.push(activated ? field : _.extend({}, field, {
+                    disabled: true,
+                    disabledReason: plugin.unavailableReason
+                }));
+            }, this);
         }, this);
 
         this.results = new SearchNotationResultCollection();
@@ -200,7 +216,7 @@ export default Marionette.Object.extend({
         this.results.reset();
 
         // Input
-        var inputView = new InputView({initialQuery: this.query});
+        var inputView = new InputView({initialQuery: this.query, placeholder: field.placeholder});
         regions.searchInput.show(inputView);
 
         // Neume gallery
