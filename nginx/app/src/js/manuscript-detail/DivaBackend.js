@@ -31,9 +31,9 @@ const OMR_MIN_ZOOM_PADDING = 2;
 const OMR_HIGHLIGHT_ID_PATTERN = /^omr-highlight-\d+-(\d+)-\d+$/;
 
 /**
- * Diva backend for DivaAdapter. Lazily loads OpenSeadragon and the vendored Diva
- * bundle, mounts the viewer, and adapts Diva's public API to the adapter's
- * events, tracking the current page index and page URIs along the way.
+ * Diva backend for DivaAdapter. Lazily loads OpenSeadragon and the Diva bundle,
+ * mounts the viewer, and adapts Diva's public API to the adapter's events,
+ * tracking the current page index and page URIs along the way.
  */
 export default class DivaBackend {
     constructor(options) {
@@ -87,7 +87,7 @@ export default class DivaBackend {
             .then(() => {
                 if (this.destroyed)
                     return undefined;
-                return import(/* webpackChunkName: "diva" */ 'diva');
+                return import(/* webpackChunkName: "diva" */ 'diva.js');
             })
             .then(() => {
                 if (this.destroyed)
