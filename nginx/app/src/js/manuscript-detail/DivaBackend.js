@@ -233,10 +233,13 @@ export default class DivaBackend {
      * x, y, w, h } in full-resolution pixels) per result. [] clears them.
      */
     setHighlights(resultRegions) {
-        if (this.ready)
+        if (this.ready) {
             this.applyHighlights(resultRegions);
-        else
+        } else {
             this.pendingHighlights = resultRegions;
+            // A deferred focus indexes the previous results.
+            this.pendingFocusIndex = null;
+        }
     }
 
     /** Requires the page tables, so only call this once the viewer is ready. */
