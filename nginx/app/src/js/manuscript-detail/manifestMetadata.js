@@ -1,7 +1,7 @@
 /**
  * Pick a display string out of a IIIF v3 language map ({ en: ["..."], ... }),
  * preferring English and otherwise the first language present. Multiple values
- * are joined with <br> since the attribution is rendered as HTML.
+ * go on separate lines.
  */
 function pickLanguageValue(languageMap) {
     if (!languageMap)
@@ -9,7 +9,12 @@ function pickLanguageValue(languageMap) {
 
     var language = languageMap.en ? 'en' : Object.keys(languageMap)[0];
     var values = languageMap[language];
-    return Array.isArray(values) ? values.join('<br>') : values;
+    return Array.isArray(values) ? values.join('\n') : values;
+}
+
+/** Keep only http(s) URLs, so a manifest can't supply a javascript: link. */
+function httpUrl(url) {
+    return /^https?:\/\//i.test(url) ? url : undefined;
 }
 
 /**
@@ -31,7 +36,7 @@ export default function extractImageAttribution(manifest) {
         imageAttribution: manifest.requiredStatement
             ? pickLanguageValue(manifest.requiredStatement.value)
             : manifest.attribution,
-        imageLogoUrl: providerLogo ? providerLogo.id : v2Logo,
-        imageLicence: manifest.rights || manifest.license
+        imageLogoUrl: httpUrl(providerLogo ? providerLogo.id : v2Logo),
+        imageLicence: httpUrl(manifest.rights || manifest.license)
     };
 }
