@@ -14,7 +14,12 @@ export default Backbone.Model.extend({
         folio_count: null,
         chant_count: null,
         cantus_url: null,
-        manifest_url: null
+        manifest_url: null,
+
+        // Set from the IIIF manifest once it loads (see manifestMetadata.js)
+        imageAttribution: null,
+        imageLogoUrl: null,
+        imageLicence: null
     },
 
     // jscs:enable
